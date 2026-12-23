@@ -104,12 +104,47 @@ self_update() {
     CONSUELA_BIN=$dir sh "$installer"
 }
 
+init_style() {
+  C_BOLD=
+  C_DIM=
+  C_GREEN=
+  C_YELLOW=
+  C_RED=
+  C_RESET=
+  USE_ANSI=0
+  if [ -t 1 ] && [ -z "${NO_COLOR-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+    USE_ANSI=1
+    esc=$(printf '\033')
+    C_BOLD="${esc}[1m"
+    C_DIM="${esc}[2m"
+    C_GREEN="${esc}[32m"
+    C_YELLOW="${esc}[33m"
+    C_RED="${esc}[31m"
+    C_RESET="${esc}[0m"
+  fi
+  C_ERR_YELLOW=
+  C_ERR_RESET=
+  if [ -t 2 ] && [ -z "${NO_COLOR-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+    esc=$(printf '\033')
+    C_ERR_YELLOW="${esc}[33m"
+    C_ERR_RESET="${esc}[0m"
+  fi
+}
+
+short_path() {
+  case "$1" in
+    "$HOME"/*) printf '%s%s\n' "$TILDE" "${1#"$HOME"}" ;;
+    "$HOME") printf '%s\n' "$TILDE" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 have() {
   command -v "$1" >/dev/null 2>&1
 }
 
 warn() {
-  echo "warning: $*" >&2
+  printf '%swarning:%s %s\n' "$C_ERR_YELLOW" "$C_ERR_RESET" "$*" >&2
 }
 
 # Tools in /usr/bin such as xcrun and python3 are stubs that open an install
@@ -289,14 +324,26 @@ EOF
 }
 
 # Prints the paths in $1 whose top-level entries the current user owns.
-# Warns about the rest: rm cannot delete another user's folders.
+# Warns once per path about the rest: rm cannot delete another user's folders.
 owned_paths() {
   uid=$(id -u)
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     foreign=$(find -H "$p" -mindepth 1 -maxdepth 1 ! -user "$uid" 2>/dev/null | sed -n '1p')
     if [ -n "$foreign" ]; then
-      warn "skipping $p: $foreign is owned by $(stat -f %Su "$foreign" 2>/dev/null || echo another user); remove it with sudo rm -rf"
+      real=$(canonical_path "$p" 2>/dev/null) || real=$p
+      already=0
+      if [ -n "${PLAN_DIR-}" ] && [ -f "$PLAN_DIR/skipped_owned" ] &&
+        grep -qxF -- "$real" "$PLAN_DIR/skipped_owned" 2>/dev/null; then
+        already=1
+      fi
+      if [ "$already" -eq 0 ]; then
+        if [ -n "${PLAN_DIR-}" ] && [ -d "$PLAN_DIR" ]; then
+          printf '%s\n' "$real" >>"$PLAN_DIR/skipped_owned"
+        fi
+        owner=$(stat -f %Su "$foreign" 2>/dev/null || echo "another user")
+        warn "skipping $(short_path "$p"): ${foreign##*/} is owned by $owner; remove it with sudo rm -rf"
+      fi
     else
       printf '%s\n' "$p"
     fi
@@ -369,6 +416,7 @@ add() {
   action=$4
   arg=${5-}
   kind=${6:-firm}
+  measure=${7-}
   case "$kb" in
     ''|*[!0-9]*) kb=0 ;;
   esac
@@ -389,10 +437,11 @@ add() {
   printf '%s\n' "$action" >"$rec/action"
   printf '%s' "$arg" >"$rec/arg"
   printf '%s\n' "$kind" >"$rec/kind"
+  printf '%s' "$measure" >"$rec/measure"
 }
 
 add_estimate() {
-  add "$1" "$2" "$3" "$4" "${5-}" estimate
+  add "$1" "$2" "$3" "$4" "${5-}" estimate "${6-}"
 }
 
 claimed_kb() {
@@ -403,7 +452,7 @@ claimed_kb() {
 add_clear() {
   claim_paths "$(owned_paths "$(allowed_paths "$3")")"
   paths=${CLAIMED_PATHS%"$NL"}
-  add "$1" "$(printf '%s\n' "$paths" | paths_du_kb)" "$2" "${4:-clear_dir}" "$paths"
+  add "$1" "$(printf '%s\n' "$paths" | paths_du_kb)" "$2" "${4:-clear_dir}" "$paths" firm "$paths"
 }
 
 # Usage: sum_plan_kb [kind] [space-separated groups]
@@ -454,7 +503,7 @@ fmt_run_total() {
   elif [ "$1" -le 0 ]; then
     out="~$(fmt_kb "$2") estimated"
   else
-    out="$(fmt_kb "$1"), plus ~$(fmt_kb "$2") estimated"
+    out="~$(fmt_kb $(($1 + $2))) ($(fmt_kb "$1") + ~$(fmt_kb "$2") estimated)"
   fi
   if [ "$unknown" -gt 0 ]; then
     if [ "$1" -le 0 ] && [ "$2" -le 0 ]; then
@@ -466,25 +515,101 @@ fmt_run_total() {
   printf '%s' "$out"
 }
 
-# Usage: print_plan <pad> [print group flag]
-print_plan() {
-  pad=
-  if [ "${1:-0}" -gt 0 ]; then
-    pad=' '
+# Usage: fmt_short_total <firm kb> <estimated kb> [unknown count]
+fmt_short_total() {
+  unk=${3:-0}
+  if [ "$1" -le 0 ] && [ "$2" -le 0 ] && [ "$unk" -gt 0 ]; then
+    printf '?'
+    return 0
   fi
+  if [ "$2" -le 0 ]; then
+    out=$(fmt_kb "$1")
+  elif [ "$1" -le 0 ]; then
+    out="~$(fmt_kb "$2")"
+  else
+    out="~$(fmt_kb $(($1 + $2)))"
+  fi
+  if [ "$unk" -gt 0 ]; then
+    out="$out + ?"
+  fi
+  printf '%s' "$out"
+}
+
+group_title() {
+  case "$1" in
+    xcode) echo "Xcode" ;;
+    xcode-previews) echo "Xcode Previews" ;;
+    xcodebuildmcp) echo "XcodeBuildMCP" ;;
+    fusion) echo "Autodesk Fusion" ;;
+    cache) echo "Caches" ;;
+    docker)
+      if [ -n "$DOCKER_CTX" ]; then
+        echo "Docker ($DOCKER_CTX)"
+      else
+        echo "Docker"
+      fi
+      ;;
+    docker-volume) echo "Docker Volumes" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# Usage: print_plan [flag]
+print_plan() {
   i=1
   while [ "$i" -le "$PLAN_COUNT" ]; do
     rec=$(plan_rec "$i")
-    mark=$pad
+    sz=$(sed -n '1p' "$rec/size")
     if [ "$(sed -n '1p' "$rec/kind")" = estimate ]; then
-      mark='~'
+      sz="~$sz"
     fi
     flag=
-    if [ -n "${2-}" ]; then
+    if [ -n "${1-}" ]; then
       flag=$(printf '%-17s ' "--$(sed -n '1p' "$rec/group")")
     fi
-    printf '  %s%s%8s  %s\n' "$flag" "$mark" "$(sed -n '1p' "$rec/size")" "$(sed -n '1p' "$rec/label")"
+    printf '  %s%9s  %s\n' "$flag" "$sz" "$(sed -n '1p' "$rec/label")"
     i=$((i + 1))
+  done
+}
+
+# Prints the plan grouped by category, sorted largest-first within each group.
+print_plan_grouped() {
+  first_grp=1
+  ordered="xcode xcode-previews xcodebuildmcp fusion cache docker docker-volume"
+  extra=$(sed -n '1p' "$PLAN_DIR"/*/group 2>/dev/null | LC_ALL=C sort -u | while IFS= read -r g; do
+    in_groups "$g" "$ordered" || printf '%s ' "$g"
+  done)
+  # shellcheck disable=SC2086
+  for grp in $ordered $extra; do
+    plan_has_group "$grp" || continue
+    if [ "$first_grp" -eq 0 ]; then
+      echo
+    fi
+    first_grp=0
+    g_firm=$(sum_plan_kb firm "$grp")
+    g_est=$(sum_plan_kb estimate "$grp")
+    g_unk=$(count_plan unknown "$grp")
+    g_sub=$(fmt_short_total "$g_firm" "$g_est" "$g_unk")
+    printf '%s%s%s %s(%s)%s\n' "$C_BOLD" "$(group_title "$grp")" "$C_RESET" "$C_DIM" "$g_sub" "$C_RESET"
+    rows=
+    i=1
+    while [ "$i" -le "$PLAN_COUNT" ]; do
+      rec=$(plan_rec "$i")
+      if [ "$(sed -n '1p' "$rec/group")" = "$grp" ]; then
+        kb=$(sed -n '1p' "$rec/kb")
+        sz=$(sed -n '1p' "$rec/size")
+        if [ "$(sed -n '1p' "$rec/kind")" = estimate ]; then
+          sz="~$sz"
+        fi
+        lbl=$(sed -n '1p' "$rec/label")
+        rows="$rows$kb$TAB$sz$TAB$lbl$NL"
+      fi
+      i=$((i + 1))
+    done
+    printf '%s' "$rows" | LC_ALL=C sort -t "$TAB" -k1,1nr | while IFS="$TAB" read -r _ sz lbl; do
+      [ -n "$lbl" ] || continue
+      printf '  %s%9s%s  %s\n' "$C_DIM" "$sz" "$C_RESET" "$lbl"
+    done
   done
 }
 
@@ -835,6 +960,10 @@ ask_simulators() {
         echo "Cleaning $STEP..."
         before=$FAIL_COUNT
         simulator_runtime_remove "$id" "$rid"
+        if [ "$FAIL_COUNT" -eq "$before" ]; then
+          SAVED_KB=$((SAVED_KB + f5 + f7))
+          CLEANED_COUNT=$((CLEANED_COUNT + 1))
+        fi
         ;;
       device)
         printf '%s (%s, %s, last used %s): delete, erase, or keep? [d/e/K] ' \
@@ -849,6 +978,11 @@ ask_simulators() {
         echo "Cleaning $STEP..."
         before=$FAIL_COUNT
         simulator_device_act "$act" "$id"
+        if [ "$FAIL_COUNT" -eq "$before" ]; then
+          SAVED_KB=$((SAVED_KB + f6))
+          [ "$act" = delete ] || SAVED_APPROX=$((SAVED_APPROX + 1))
+          CLEANED_COUNT=$((CLEANED_COUNT + 1))
+        fi
         ;;
       *) continue ;;
     esac
@@ -920,7 +1054,7 @@ scan_xcode() {
   if xcode_ready; then
     claim_paths "$(allowed_paths "$HOME/Library/Developer/XCTestDevices")"
     XCTEST_DEVICES=${CLAIMED_PATHS%"$NL"}
-    add xcode "$(claimed_kb)" "XCTestDevices" simctl_set "$XCTEST_DEVICES"
+    add xcode "$(claimed_kb)" "XCTestDevices" simctl_set "$XCTEST_DEVICES" firm "$XCTEST_DEVICES"
 
     scan_out=$(simctl_scan_unless_multiple_xcodes) || scan_out=
     while IFS= read -r line; do
@@ -956,9 +1090,9 @@ EOF
   cocoapods="$HOME/Library/Caches/CocoaPods"
   if have pod; then
     claim_paths "$cocoapods"
-    add xcode "$(claimed_kb)" "CocoaPods cache clean --all" cocoapods "$cocoapods"
+    add xcode "$(claimed_kb)" "CocoaPods cache" cocoapods "$cocoapods" firm "$cocoapods"
   else
-    add_clear xcode "CocoaPods cache directory" "$cocoapods"
+    add_clear xcode "CocoaPods cache" "$cocoapods"
   fi
 }
 
@@ -988,7 +1122,7 @@ scan_xcode_previews() {
   p=${CLAIMED_PATHS%"$NL"}
   [ -n "$p" ] || return 0
   add xcode-previews "$(device_set_kb "$p")" \
-    "Xcode Previews simulators (simctl --set <Previews set> delete all)" simctl_set "$p"
+    "Xcode Previews simulators (simctl --set <Previews set> delete all)" simctl_previews "$p" firm "$p"
 }
 
 # Test products names XcodeBuildMCP creates: <tool>_<UTC time>_pid<n>_<hex>.
@@ -1088,7 +1222,7 @@ scan_xcodebuildmcp() {
   dd_paths=${CLAIMED_PATHS%"$NL"}
   dd_n=$(printf '%s' "$dd_paths" | grep -c . || :)
   add xcodebuildmcp "$(printf '%s\n' "$dd_paths" | paths_du_kb)" \
-    "XcodeBuildMCP DerivedData contents ($dd_n workspace(s))" mcp_derived_data "$dd_paths"
+    "XcodeBuildMCP DerivedData contents ($dd_n workspace(s))" mcp_derived_data "$dd_paths" firm "$dd_paths"
   claim_paths "$tp_paths"
   tp_paths=${CLAIMED_PATHS%"$NL"}
   while IFS= read -r t; do
@@ -1099,7 +1233,7 @@ scan_xcodebuildmcp() {
 $tp_paths
 EOF
   add xcodebuildmcp "$tp_kb" \
-    "XcodeBuildMCP finished test products ($tp_count run(s))" mcp_test_products "$tp_paths"
+    "XcodeBuildMCP finished test products ($tp_count run(s))" mcp_test_products "$tp_paths" firm "$tp_paths"
 }
 
 FUSION_PROD_REL="Library/Application Support/Autodesk/webdeploy/production"
@@ -1197,7 +1331,7 @@ scan_fusion() {
   fi
   claim_paths "$paths"
   paths=${CLAIMED_PATHS%"$NL"}
-  add fusion "$(printf '%s\n' "$paths" | paths_du_kb)" "$label" fusion_versions "$paths"
+  add fusion "$(printf '%s\n' "$paths" | paths_du_kb)" "$label" fusion_versions "$paths" firm "$paths"
 }
 
 # Rechecks that Fusion is stopped and each planned path is still an inactive
@@ -1298,25 +1432,25 @@ scan_cache() {
   npm_cache=$(cache_path_or_default "$HOME/.npm" npm config get cache)
   if have npm; then
     claim_paths "$npm_cache/_cacache"
-    add cache "$(claimed_kb)" "npm cache clean --force" npm_clean "$npm_cache"
-    add_clear cache "npx package cache" "$npm_cache/_npx"
+    add cache "$(claimed_kb)" "npm cache" npm_clean "$npm_cache" firm "${CLAIMED_PATHS%"$NL"}"
+    add_clear cache "npx cache" "$npm_cache/_npx"
   else
-    add_clear cache "npm cache directory" "$npm_cache"
+    add_clear cache "npm cache" "$npm_cache"
   fi
 
   yarn_arg=$(yarn_cache_paths)
   if have yarn; then
     claim_paths "$yarn_arg"
-    add cache "$(claimed_kb)" "Yarn cache clean" yarn_clean "$yarn_arg"
+    add cache "$(claimed_kb)" "Yarn cache" yarn_clean "$yarn_arg" firm "${CLAIMED_PATHS%"$NL"}"
   else
-    add_clear cache "Yarn cache directories" "$yarn_arg"
+    add_clear cache "Yarn cache" "$yarn_arg"
   fi
 
   pnpm_store=$(cache_path_or_default "$HOME/Library/pnpm/store" pnpm store path)
   if have pnpm; then
     claim_paths "$pnpm_store"
     add_estimate cache "$(claimed_kb)" \
-      "pnpm store prune (unreferenced packages)" pnpm_prune "$pnpm_store"
+      "pnpm store (unreferenced)" pnpm_prune "$pnpm_store" "${CLAIMED_PATHS%"$NL"}"
   fi
 
   bun_cache="$HOME/.bun/install/cache"
@@ -1328,18 +1462,18 @@ scan_cache() {
   fi
   if [ -n "$pip_cache" ]; then
     claim_paths "$pip_cache"
-    add cache "$(claimed_kb)" "pip cache purge" pip_purge "$pip_cache"
+    add cache "$(claimed_kb)" "pip cache" pip_purge "$pip_cache" firm "${CLAIMED_PATHS%"$NL"}"
   else
     pip_cache="$HOME/Library/Caches/pip"
-    add_clear cache "pip cache directory" "$pip_cache"
+    add_clear cache "pip cache" "$pip_cache"
   fi
 
   uv_arg=$(uv_cache_paths)
   if have uv; then
     claim_paths "$uv_arg"
-    add cache "$(claimed_kb)" "uv cache clean" uv_clean "$uv_arg"
+    add cache "$(claimed_kb)" "uv cache" uv_clean "$uv_arg" firm "${CLAIMED_PATHS%"$NL"}"
   else
-    add_clear cache "uv cache directories" "$uv_arg"
+    add_clear cache "uv cache" "$uv_arg"
   fi
 
   poetry_dir=$(cache_path_or_default "$HOME/Library/Caches/pypoetry" poetry config cache-dir)
@@ -1350,10 +1484,10 @@ scan_cache() {
   add_clear cache "Poetry cache and artifacts (virtualenvs kept)" "$(poetry_paths "$poetry_dir")"
 
   brew_cache=$(cache_path_or_default "$HOME/Library/Caches/Homebrew" brew --cache)
-  add_clear cache "Homebrew download cache" "$brew_cache"
+  add_clear cache "Homebrew downloads" "$brew_cache"
   if have brew; then
     add_estimate cache "$(brew_cleanup_kb "$brew_cache")" \
-      "brew cleanup (old versions, stale files)" brew_cleanup
+      "Homebrew cleanup (old versions, stale files)" brew_cleanup
   fi
 
   add_clear cache "TypeScript typings cache" "$HOME/Library/Caches/typescript"
@@ -1397,66 +1531,110 @@ scan_unknown_caches() {
     if unknown_cache_skipped "$d" || overlaps_claimed "$d" || ! path_is_allowed "$d"; then
       continue
     fi
-    [ -n "$(owned_paths "$d")" ] || continue
     kb=$(du_kb "$d")
     [ "$kb" -ge "$UNKNOWN_CACHE_MIN_KB" ] || continue
+    [ -n "$(owned_paths "$d")" ] || continue
     UNKNOWN_CACHES="$UNKNOWN_CACHES$kb$TAB$d$NL"
   done
   UNKNOWN_CACHES=$(printf '%s' "$UNKNOWN_CACHES" | LC_ALL=C sort -t "$TAB" -k1,1nr)
 }
 
+sum_unknown_caches_kb() {
+  s=0
+  while IFS="$TAB" read -r kb p; do
+    [ -n "$p" ] || continue
+    s=$((s + kb))
+  done <<EOF
+$UNKNOWN_CACHES
+EOF
+  printf '%s\n' "$s"
+}
+
+count_unknown_caches() {
+  printf '%s' "$UNKNOWN_CACHES" | grep -c . || :
+}
+
 # Usage: print_unknown_caches <note>
 print_unknown_caches() {
-  echo "Other caches consuela does not know ($1):"
+  unk_total=$(fmt_kb "$(sum_unknown_caches_kb)")
+  printf '%sOther caches%s %s(%s, %s)%s:\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$unk_total" "$1" "$C_RESET"
   printf '%s\n' "$UNKNOWN_CACHES" | while IFS="$TAB" read -r kb p; do
-    printf '   %8s  %s\n' "$(fmt_kb "$kb")" "$TILDE${p#"$HOME"}"
+    [ -n "$p" ] || continue
+    printf '  %s%9s%s  %s\n' "$C_DIM" "$(fmt_kb "$kb")" "$C_RESET" "$(short_path "$p")"
   done
 }
 
-ask_unknown_caches() {
-  echo "Other caches consuela does not know. Each app downloads or rebuilds what it needs again."
+# Prints the unknown-caches section with the note matching the current run mode.
+show_unknown_caches() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    print_unknown_caches "optional at a terminal"
+  elif [ "$YES" -eq 1 ] || [ ! -t 0 ]; then
+    print_unknown_caches "skipped; run consuela at a terminal without -y to choose"
+  else
+    print_unknown_caches "optional; apps rebuild as needed"
+  fi
+}
+
+# Prompts one by one for each unknown cache, setting SELECTED_UNKNOWN to
+# the chosen "<kb><TAB><path>" lines.
+pick_unknown_caches() {
+  SELECTED_UNKNOWN=
   while IFS="$TAB" read -r kb p <&3; do
     [ -n "$p" ] || continue
-    shown="$TILDE${p#"$HOME"}"
-    printf 'Wipe the contents of %s (%s)? [y/N] ' "$shown" "$(fmt_kb "$kb")"
+    shown=$(short_path "$p")
+    printf '  Wipe %s (%s)? [y/N] ' "$shown" "$(fmt_kb "$kb")"
     read -r ans || ans=n
     case "$ans" in
-      y|Y|yes|YES) ;;
-      *) continue ;;
+      y|Y|yes|YES) SELECTED_UNKNOWN="$SELECTED_UNKNOWN$kb$TAB$p$NL" ;;
     esac
-    STEP="cache $shown"
-    echo "Cleaning $STEP..."
-    before=$FAIL_COUNT
-    run_ok clear_dir "$p"
-    if [ "$FAIL_COUNT" -ne "$before" ]; then
-      FAILED_STEPS="$FAILED_STEPS  $STEP$NL"
-    fi
   done 3<<EOF
 $UNKNOWN_CACHES
 EOF
 }
 
-# Asks at a terminal; lists the caches for a dry run, -y, or no terminal.
-handle_unknown_caches() {
-  [ -n "$UNKNOWN_CACHES" ] || return 0
-  if [ "$DRY_RUN" -eq 1 ]; then
-    print_unknown_caches "asked one by one at a terminal"
-  elif [ "$YES" -eq 1 ] || [ ! -t 0 ]; then
-    print_unknown_caches "skipped; run consuela at a terminal without -y to choose"
-  else
-    ask_unknown_caches
-  fi
-  echo
+# Cleans every "<kb><TAB><path>" line in SELECTED_UNKNOWN.
+run_unknown_caches() {
+  [ -n "$SELECTED_UNKNOWN" ] || return 0
+  while IFS="$TAB" read -r kb p; do
+    [ -n "$p" ] || continue
+    shown=$(short_path "$p")
+    run_step "$shown" clear_dir "$p" "$kb" firm "$p"
+  done <<EOF
+$SELECTED_UNKNOWN
+EOF
 }
 
 finish_run() {
+  free_kb=$(df -Pk "$HOME_REAL" 2>/dev/null | awk 'NR==2 {print $4}')
+  free_note=
+  case "$free_kb" in
+    ''|*[!0-9]*) ;;
+    *) free_note=" ($(fmt_kb "$free_kb") free on disk)" ;;
+  esac
+  prefix=
+  [ "$SAVED_APPROX" -eq 0 ] || prefix='~'
+  if [ "$SAVED_KB" -le 0 ] && [ "$SAVED_UNKNOWN" -gt 0 ]; then
+    reclaimed_str="$SAVED_UNKNOWN item(s) of unknown size"
+  elif [ "$SAVED_UNKNOWN" -gt 0 ]; then
+    reclaimed_str="${prefix}$(fmt_kb "$SAVED_KB"), plus $SAVED_UNKNOWN item(s) of unknown size"
+  else
+    reclaimed_str="${prefix}$(fmt_kb "$SAVED_KB")"
+  fi
   if [ -n "$FAILED_STEPS" ]; then
     n=$(printf '%s' "$FAILED_STEPS" | awk 'END { print NR }')
+    if [ "$SAVED_KB" -gt 0 ] || [ "$SAVED_UNKNOWN" -gt 0 ]; then
+      printf '\n%sReclaimed %s%s%s.\n' "$C_BOLD" "$reclaimed_str" "$C_RESET" "$free_note"
+    fi
     echo "Done with $n failed step(s):" >&2
     printf '%s' "$FAILED_STEPS" >&2
     exit 1
   fi
-  echo "Done."
+  if [ "$CLEANED_COUNT" -gt 0 ]; then
+    printf '\n%sDone.%s Reclaimed %s%s%s%s.\n' \
+      "$C_GREEN" "$C_RESET" "$C_BOLD" "$reclaimed_str" "$C_RESET" "$free_note"
+  else
+    echo "Done. Nothing deleted."
+  fi
   exit 0
 }
 
@@ -1555,11 +1733,11 @@ $DOCKER_DF
 EOF
   if [ "$DOCKER_MODE" = dangling ]; then
     add_estimate docker "$docker_kb" \
-      "Docker dangling images, containers, build cache; volumes kept" \
+      "Dangling images, containers, build cache (volumes kept)" \
       docker_dangling "$DOCKER_CTX"
   else
     add_estimate docker "$docker_kb" \
-      "Docker unused images (including tagged), containers, build cache; volumes kept" \
+      "Unused images, containers, build cache (volumes kept)" \
       docker_all "$DOCKER_CTX"
   fi
   if [ "$docker_kb" -gt 0 ]; then
@@ -1623,35 +1801,82 @@ $DOCKER_VOLUMES
 EOF
 }
 
-# Lists Docker volumes. None is part of a plan unless named with
-# --docker-volume.
+# Lists Docker volumes, sorted largest-first, collapsing empty anonymous ones.
+# None is part of a plan unless named with --docker-volume.
 print_docker_volumes() {
   docker_volume_rows || return 0
   [ -n "$DOCKER_VOLUME_ROWS" ] || return 0
-  echo "Docker volumes kept (context $DOCKER_CTX, $DOCKER_ENDPOINT):"
+  vol_rows=
+  empty_anon=0
+  empty_anon_in_use=0
   while IFS="$TAB" read -r name links size; do
     [ -n "$name" ] || continue
     if printf '%s' "$DOCKER_VOLUMES" | grep -qxF -- "$name"; then
       continue
     fi
     kb=$(docker_size_kb "$size")
+    sort_kb=0
     case "$kb" in
-      ''|*[!0-9]*) shown='?' ;;
-      *) shown=$(fmt_kb "$kb") ;;
+      ''|*[!0-9]*) shown='?'; sort_kb=-1 ;;
+      *) shown=$(fmt_kb "$kb"); sort_kb=$kb ;;
     esac
-    case "$links" in
-      0) use="no containers use it" ;;
-      ''|*[!0-9]*) use="container use unknown" ;;
-      *) use="used by $links container(s)" ;;
-    esac
+    is_anon=0
     if printf '%s\n' "$name" | grep -Eq '^[0-9a-f]{64}$'; then
-      use="$use; anonymous"
+      is_anon=1
     fi
-    printf '  %8s  %s  (%s)\n' "$shown" "$name" "$use"
+    if [ "$is_anon" -eq 1 ] && [ "$sort_kb" -eq 0 ]; then
+      case "$links" in
+        0)
+          empty_anon=$((empty_anon + 1))
+          continue
+          ;;
+        ''|*[!0-9]*) ;;
+        *)
+          empty_anon_in_use=$((empty_anon_in_use + 1))
+          continue
+          ;;
+      esac
+    fi
+    case "$links" in
+      0) use="unused" ;;
+      ''|*[!0-9]*) use="container use unknown" ;;
+      1) use="in use by 1 container" ;;
+      *) use="in use by $links containers" ;;
+    esac
+    if [ "$is_anon" -eq 1 ]; then
+      use="$use, anonymous"
+    fi
+    vol_rows="$vol_rows$sort_kb$TAB$shown$TAB$name$TAB$use$NL"
   done <<EOF
 $DOCKER_VOLUME_ROWS
 EOF
-  echo "  To delete one: consuela --docker-volume NAME, then type the name."
+  if [ -z "$vol_rows" ] && [ "$empty_anon" -eq 0 ] && [ "$empty_anon_in_use" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$REPORT" -eq 1 ] || ! docker_endpoint_local; then
+    printf '%sDocker volumes kept%s %s(context %s, %s)%s:\n' \
+      "$C_BOLD" "$C_RESET" "$C_DIM" "$DOCKER_CTX" "$DOCKER_ENDPOINT" "$C_RESET"
+  else
+    printf '%sDocker volumes kept%s %s(%s)%s:\n' \
+      "$C_BOLD" "$C_RESET" "$C_DIM" "$DOCKER_CTX" "$C_RESET"
+  fi
+  if [ -n "$vol_rows" ]; then
+    printf '%s' "$vol_rows" | LC_ALL=C sort -t "$TAB" -k1,1nr | while IFS="$TAB" read -r _ shown name use; do
+      [ -n "$name" ] || continue
+      printf '  %s%9s%s  %s  %s(%s)%s\n' "$C_DIM" "$shown" "$C_RESET" "$name" "$C_DIM" "$use" "$C_RESET"
+    done
+  fi
+  if [ "$empty_anon" -gt 0 ]; then
+    label="empty anonymous volumes"
+    [ "$empty_anon" -ne 1 ] || label="empty anonymous volume"
+    printf '  %s%9s  %d %s (unused)%s\n' "$C_DIM" "0B" "$empty_anon" "$label" "$C_RESET"
+  fi
+  if [ "$empty_anon_in_use" -gt 0 ]; then
+    label="empty anonymous volumes"
+    [ "$empty_anon_in_use" -ne 1 ] || label="empty anonymous volume"
+    printf '  %s%9s  %d %s (in use)%s\n' "$C_DIM" "0B" "$empty_anon_in_use" "$label" "$C_RESET"
+  fi
+  printf '  %sDelete one: consuela --docker-volume NAME%s\n' "$C_DIM" "$C_RESET"
 }
 
 # Rechecks each planned XcodeBuildMCP DerivedData folder, then wipes its
@@ -1752,7 +1977,7 @@ run_action() {
   action=$1
   arg=$2
   case "$action" in
-    simctl_set)
+    simctl_set|simctl_previews)
       if [ -d "$arg" ]; then
         if real=$(canonical_dir "$arg") && path_is_allowed_real "$real"; then
           run_ok xcrun simctl --set "$real" delete all
@@ -1830,21 +2055,116 @@ run_action() {
   esac
 }
 
+# Usage: run_step <label> <action> <arg> <planned_kb> <kind> <measure_paths>
+run_step() {
+  STEP=$1
+  rs_action=$2
+  rs_arg=$3
+  rs_kb=${4:-0}
+  rs_kind=${5:-firm}
+  rs_measure=${6-}
+  rs_before=$FAIL_COUNT
+
+  if [ "$rs_action" = docker_volume ]; then
+    echo "Cleaning $STEP..."
+    run_action "$rs_action" "$rs_arg"
+    if [ "$FAIL_COUNT" -ne "$rs_before" ]; then
+      FAILED_STEPS="$FAILED_STEPS  $STEP$NL"
+    else
+      if [ "$rs_kind" = unknown ]; then
+        SAVED_UNKNOWN=$((SAVED_UNKNOWN + 1))
+      else
+        SAVED_KB=$((SAVED_KB + rs_kb))
+        [ "$rs_kind" = firm ] || SAVED_APPROX=$((SAVED_APPROX + 1))
+      fi
+      CLEANED_COUNT=$((CLEANED_COUNT + 1))
+    fi
+    return 0
+  fi
+
+  step_log="$PLAN_DIR/step.log"
+  : >"$step_log"
+  if [ "$USE_ANSI" -eq 1 ]; then
+    printf '  %s...%s  %s' "$C_DIM" "$C_RESET" "$STEP"
+  fi
+  run_action "$rs_action" "$rs_arg" >"$step_log" 2>&1
+  if [ "$USE_ANSI" -eq 1 ]; then
+    printf '\r\033[K'
+  fi
+
+  if [ "$FAIL_COUNT" -ne "$rs_before" ]; then
+    FAILED_STEPS="$FAILED_STEPS  $STEP$NL"
+    if [ "$rs_action" = simctl_previews ]; then
+      after_kb=$(device_set_kb "$rs_arg")
+      partial_saved=$((rs_kb - after_kb))
+      [ "$partial_saved" -le 0 ] || SAVED_KB=$((SAVED_KB + partial_saved))
+    elif [ -n "$rs_measure" ]; then
+      after_kb=$(printf '%s\n' "$rs_measure" | paths_du_kb)
+      partial_saved=$((rs_kb - after_kb))
+      [ "$partial_saved" -le 0 ] || SAVED_KB=$((SAVED_KB + partial_saved))
+    fi
+    printf '  %s✗%s  %9s  %s\n' "$C_RED" "$C_RESET" "failed" "$STEP"
+    if [ -s "$step_log" ]; then
+      sed 's/^/    /' "$step_log" >&2
+    fi
+    return 0
+  fi
+
+  step_saved=$rs_kb
+  step_approx=0
+  if [ "$rs_action" = simctl_previews ]; then
+    after_kb=$(device_set_kb "$rs_arg")
+    step_saved=$((rs_kb - after_kb))
+    [ "$step_saved" -ge 0 ] || step_saved=0
+  elif [ -n "$rs_measure" ]; then
+    after_kb=$(printf '%s\n' "$rs_measure" | paths_du_kb)
+    step_saved=$((rs_kb - after_kb))
+    [ "$step_saved" -ge 0 ] || step_saved=0
+  elif [ "$rs_action" = docker_all ] || [ "$rs_action" = docker_dangling ]; then
+    reclaimed=$(awk '/^Total reclaimed space:/ { print $4; exit }' "$step_log")
+    parsed_kb=
+    if [ -n "$reclaimed" ]; then
+      parsed_kb=$(docker_size_kb "$reclaimed")
+    fi
+    case "$parsed_kb" in
+      ''|*[!0-9]*) step_approx=1 ;;
+      *) step_saved=$parsed_kb ;;
+    esac
+  elif [ "$rs_action" = brew_cleanup ]; then
+    reclaimed=$(awk '/freed approximately / { sub(/.*freed approximately /, ""); sub(/ .*/, ""); print; exit }' "$step_log")
+    parsed_kb=
+    if [ -n "$reclaimed" ]; then
+      parsed_kb=$(docker_size_kb "$reclaimed")
+    fi
+    case "$parsed_kb" in
+      ''|*[!0-9]*) step_approx=1 ;;
+      *) step_saved=$parsed_kb ;;
+    esac
+  elif [ "$rs_kind" != firm ]; then
+    step_approx=1
+  fi
+
+  SAVED_KB=$((SAVED_KB + step_saved))
+  SAVED_APPROX=$((SAVED_APPROX + step_approx))
+  CLEANED_COUNT=$((CLEANED_COUNT + 1))
+
+  saved_str=$(fmt_kb "$step_saved")
+  [ "$step_approx" -eq 0 ] || saved_str="~$saved_str"
+  printf '  %s✓%s  %s%9s%s  %s\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$saved_str" "$C_RESET" "$STEP"
+}
+
 run_plan() {
   FAILED_STEPS=
   i=1
   while [ "$i" -le "$PLAN_COUNT" ]; do
     rec=$(plan_rec "$i")
-    STEP=$(sed -n '1p' "$rec/label")
+    lbl=$(sed -n '1p' "$rec/label")
     action=$(sed -n '1p' "$rec/action")
     arg=$(cat "$rec/arg")
-    echo "Cleaning $STEP..."
-    before=$FAIL_COUNT
-    run_action "$action" "$arg"
-    if [ "$FAIL_COUNT" -ne "$before" ]; then
-      FAILED_STEPS="$FAILED_STEPS  $STEP
-"
-    fi
+    kb=$(sed -n '1p' "$rec/kb")
+    kind=$(sed -n '1p' "$rec/kind")
+    measure=$(cat "$rec/measure" 2>/dev/null || :)
+    run_step "$lbl" "$action" "$arg" "$kb" "$kind" "$measure"
     i=$((i + 1))
   done
 }
@@ -2087,7 +2407,7 @@ run_report() {
   if [ "$PLAN_COUNT" -eq 0 ]; then
     echo "  none"
   else
-    print_plan "$(($(sum_plan_kb estimate) + $(count_plan unknown)))" flag
+    print_plan flag
   fi
   echo
   printf 'Default run (consuela with no flags): %s\n' "$(fmt_run_total \
@@ -2262,9 +2582,6 @@ consuela_main() {
   estimate_kb=$(sum_plan_kb estimate)
   unknown_n=$(count_plan unknown)
 
-  echo
-  printf 'This run:   %s\n' "$(fmt_run_total "$firm_kb" "$estimate_kb" "$unknown_n")"
-
   if [ "$PLAN_COUNT" -eq 0 ]; then
     echo
     if [ -n "$DOCKER_SHOW_VOLUMES" ]; then
@@ -2276,8 +2593,38 @@ consuela_main() {
       exit 0
     fi
     FAILED_STEPS=
-    handle_unknown_caches
-    handle_simulators
+    if [ -n "$UNKNOWN_CACHES" ]; then
+      show_unknown_caches
+      echo
+      if [ "$DRY_RUN" -eq 0 ] && [ "$YES" -eq 0 ] && [ -t 0 ]; then
+        unk_n=$(count_unknown_caches)
+        if [ "$unk_n" -eq 1 ]; then
+          IFS="$TAB" read -r kb p <<EOF
+$UNKNOWN_CACHES
+EOF
+          printf 'Wipe %s (%s)? [y/N] ' "$(short_path "$p")" "$(fmt_kb "$kb")"
+          read -r ans || ans=n
+          case "$ans" in
+            y|Y|yes|YES) SELECTED_UNKNOWN=$UNKNOWN_CACHES ;;
+          esac
+        else
+          unk_total=$(fmt_kb "$(sum_unknown_caches_kb)")
+          printf 'Wipe other caches (%s)? [a]ll, [p]ick, [N]o: ' "$unk_total"
+          read -r ans || ans=n
+          case "$ans" in
+            a|A|all|ALL|y|Y|yes|YES) SELECTED_UNKNOWN=$UNKNOWN_CACHES ;;
+            p|P|pick|PICK) pick_unknown_caches ;;
+          esac
+        fi
+        if [ -n "$SELECTED_UNKNOWN" ]; then
+          echo
+          run_unknown_caches
+        fi
+      fi
+    fi
+    if [ -n "$SIM_ROWS" ]; then
+      handle_simulators
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "Dry run: nothing deleted."
       exit 0
@@ -2286,15 +2633,22 @@ consuela_main() {
   fi
 
   echo
-  print_plan "$((estimate_kb + unknown_n))"
+  print_plan_grouped
   echo
+  printf '%sPlan:%s %s\n' "$C_BOLD" "$C_RESET" "$(fmt_run_total "$firm_kb" "$estimate_kb" "$unknown_n")"
 
   if [ -n "$DOCKER_SHOW_VOLUMES" ]; then
-    print_docker_volumes
     echo
+    print_docker_volumes
   fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    handle_unknown_caches
+
+  if [ -n "$UNKNOWN_CACHES" ]; then
+    echo
+    show_unknown_caches
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ] && [ -n "$SIM_ROWS" ]; then
+    echo
     handle_simulators
   fi
 
@@ -2304,19 +2658,21 @@ consuela_main() {
   if plan_has_xcode; then
     if ! xcode_tools=$(running_xcode_tools); then
       xcode_guard="Xcode tool check failed"
-      echo "$xcode_guard. Make sure Xcode, Simulator, booted simulators, and xcodebuild are stopped."
+      echo
+      printf '%s!%s %s. Make sure Xcode, Simulator, booted simulators, and xcodebuild are stopped.\n' \
+        "$C_YELLOW" "$C_RESET" "$xcode_guard"
       need_confirm=1
     elif [ -n "$xcode_tools" ]; then
       xcode_guard="Xcode tools running: $xcode_tools"
-      echo "$xcode_guard"
-      echo "Stop them before you continue."
+      echo
+      printf '%s!%s %s\n' "$C_YELLOW" "$C_RESET" "$xcode_guard"
+      echo "  Stop them before you continue."
       need_confirm=1
-    elif [ "$DRY_RUN" -eq 0 ]; then
-      echo "Do not start Xcode builds or tests until cleanup finishes."
     fi
   fi
 
-  if [ -n "$DOCKER_TARGET" ]; then
+  if [ -n "$DOCKER_TARGET" ] && { ! docker_endpoint_local || plan_has_group docker-volume; }; then
+    echo
     echo "Docker endpoint: $DOCKER_TARGET"
   fi
   if plan_has_group docker-volume; then
@@ -2324,32 +2680,46 @@ consuela_main() {
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
+    echo
     echo "Dry run: nothing deleted."
     exit 0
   fi
 
   if [ "$need_confirm" -eq 1 ]; then
+    echo
     if [ "$YES" -eq 1 ] && [ -n "$xcode_guard" ] && [ ! -t 0 ]; then
       echo "-y ignored: $xcode_guard" >&2
     fi
-    printf 'Proceed? [y/N] '
-    read -r ans || ans=n
-    echo
-    case "$ans" in
-      y|Y|yes|YES) ;;
-      *)
-        echo "Aborted." >&2
-        exit 1
-        ;;
-    esac
+    if [ -n "$UNKNOWN_CACHES" ] && [ "$YES" -eq 0 ] && [ -t 0 ]; then
+      unk_total=$(fmt_kb "$(sum_unknown_caches_kb)")
+      plan_short=$(fmt_short_total "$firm_kb" "$estimate_kb" "$unknown_n")
+      printf 'Clean %s? [y]es, [a]ll (+%s other caches), [p]ick other, [N]o: ' "$plan_short" "$unk_total"
+      read -r ans || ans=n
+      case "$ans" in
+        y|Y|yes|YES) ;;
+        a|A|all|ALL) SELECTED_UNKNOWN=$UNKNOWN_CACHES ;;
+        p|P|pick|PICK) pick_unknown_caches ;;
+        *)
+          echo "Aborted." >&2
+          exit 1
+          ;;
+      esac
+    else
+      printf 'Proceed? [y/N] '
+      read -r ans || ans=n
+      case "$ans" in
+        y|Y|yes|YES) ;;
+        *)
+          echo "Aborted." >&2
+          exit 1
+          ;;
+      esac
+    fi
   fi
 
   echo
   run_plan
-  if [ -n "$UNKNOWN_CACHES" ]; then
-    echo
-    handle_unknown_caches
-  fi
+  run_unknown_caches
   if [ -n "$SIM_ROWS" ]; then
     echo
     handle_simulators
@@ -2358,6 +2728,10 @@ consuela_main() {
 }
 
 FAIL_COUNT=0
+SAVED_KB=0
+SAVED_APPROX=0
+SAVED_UNKNOWN=0
+CLEANED_COUNT=0
 STEP=
 DOCKER_CTX=
 DOCKER_ENDPOINT=
@@ -2369,9 +2743,12 @@ DOCKER_VOLUMES_STATE=
 DOCKER_VOLUME_ROWS=
 DOCKER_SHOW_VOLUMES=
 UNKNOWN_CACHES=
+SELECTED_UNKNOWN=
 SIM_ROWS=
 YES=0
+REPORT=0
 DOCKER_MODE=all
+init_style
 init_safety
 
 # Sourced by tests: return. Executed: run main. SC2317 is a false positive.
