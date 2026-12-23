@@ -900,6 +900,8 @@ run --dry-run --docker-volume openchime-buildroot-cache --docker-volume other-vo
 check "two named volumes planned once each" [ "$(printf '%s\n' "$OUT" | grep -c 'Docker volume [a-z-]* (docker volume rm')" -eq 2 ]
 check "unknown size is not counted as zero" contains "$OUT" "plus 1 item(s) of unknown size"
 check "unknown size marked ?" contains "$OUT" "?  Docker volume other-vol"
+run_tty 'Type the volume name to delete it: =other-vol' -- -y --docker-volume other-vol
+check "deleting unknown-size volume reports unknown size, not 0B" contains "$OUT" "Done. Reclaimed 1 item(s) of unknown size"
 run --dry-run --docker-volume -rf
 check "invalid volume name is a usage error" [ "$ST" -eq 1 ]
 run --dry-run --docker-volume missing-vol

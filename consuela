@@ -1613,18 +1613,25 @@ finish_run() {
   esac
   prefix=
   [ "$SAVED_APPROX" -eq 0 ] || prefix='~'
+  if [ "$SAVED_KB" -le 0 ] && [ "$SAVED_UNKNOWN" -gt 0 ]; then
+    reclaimed_str="$SAVED_UNKNOWN item(s) of unknown size"
+  elif [ "$SAVED_UNKNOWN" -gt 0 ]; then
+    reclaimed_str="${prefix}$(fmt_kb "$SAVED_KB"), plus $SAVED_UNKNOWN item(s) of unknown size"
+  else
+    reclaimed_str="${prefix}$(fmt_kb "$SAVED_KB")"
+  fi
   if [ -n "$FAILED_STEPS" ]; then
     n=$(printf '%s' "$FAILED_STEPS" | awk 'END { print NR }')
-    if [ "$SAVED_KB" -gt 0 ]; then
-      printf '\n%sReclaimed %s%s%s%s.\n' "$C_BOLD" "$prefix" "$(fmt_kb "$SAVED_KB")" "$C_RESET" "$free_note"
+    if [ "$SAVED_KB" -gt 0 ] || [ "$SAVED_UNKNOWN" -gt 0 ]; then
+      printf '\n%sReclaimed %s%s%s.\n' "$C_BOLD" "$reclaimed_str" "$C_RESET" "$free_note"
     fi
     echo "Done with $n failed step(s):" >&2
     printf '%s' "$FAILED_STEPS" >&2
     exit 1
   fi
   if [ "$CLEANED_COUNT" -gt 0 ]; then
-    printf '\n%sDone.%s Reclaimed %s%s%s%s%s.\n' \
-      "$C_GREEN" "$C_RESET" "$C_BOLD" "$prefix" "$(fmt_kb "$SAVED_KB")" "$C_RESET" "$free_note"
+    printf '\n%sDone.%s Reclaimed %s%s%s%s.\n' \
+      "$C_GREEN" "$C_RESET" "$C_BOLD" "$reclaimed_str" "$C_RESET" "$free_note"
   else
     echo "Done. Nothing deleted."
   fi
@@ -2064,8 +2071,12 @@ run_step() {
     if [ "$FAIL_COUNT" -ne "$rs_before" ]; then
       FAILED_STEPS="$FAILED_STEPS  $STEP$NL"
     else
-      SAVED_KB=$((SAVED_KB + rs_kb))
-      [ "$rs_kind" = firm ] || SAVED_APPROX=$((SAVED_APPROX + 1))
+      if [ "$rs_kind" = unknown ]; then
+        SAVED_UNKNOWN=$((SAVED_UNKNOWN + 1))
+      else
+        SAVED_KB=$((SAVED_KB + rs_kb))
+        [ "$rs_kind" = firm ] || SAVED_APPROX=$((SAVED_APPROX + 1))
+      fi
       CLEANED_COUNT=$((CLEANED_COUNT + 1))
     fi
     return 0
@@ -2083,6 +2094,15 @@ run_step() {
 
   if [ "$FAIL_COUNT" -ne "$rs_before" ]; then
     FAILED_STEPS="$FAILED_STEPS  $STEP$NL"
+    if [ "$rs_action" = simctl_previews ]; then
+      after_kb=$(device_set_kb "$rs_arg")
+      partial_saved=$((rs_kb - after_kb))
+      [ "$partial_saved" -le 0 ] || SAVED_KB=$((SAVED_KB + partial_saved))
+    elif [ -n "$rs_measure" ]; then
+      after_kb=$(printf '%s\n' "$rs_measure" | paths_du_kb)
+      partial_saved=$((rs_kb - after_kb))
+      [ "$partial_saved" -le 0 ] || SAVED_KB=$((SAVED_KB + partial_saved))
+    fi
     printf '  %s✗%s  %9s  %s\n' "$C_RED" "$C_RESET" "failed" "$STEP"
     if [ -s "$step_log" ]; then
       sed 's/^/    /' "$step_log" >&2
@@ -2710,6 +2730,7 @@ EOF
 FAIL_COUNT=0
 SAVED_KB=0
 SAVED_APPROX=0
+SAVED_UNKNOWN=0
 CLEANED_COUNT=0
 STEP=
 DOCKER_CTX=

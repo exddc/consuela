@@ -40,9 +40,9 @@ See Cleanup policy for the exact command on each plan line.
 
 Poetry: consuela empties `cache` and `artifacts` inside Poetry's cache directory (`poetry config cache-dir`, default `~/Library/Caches/pypoetry`). It keeps `virtualenvs`. If `poetry config virtualenvs.path` points inside `cache` or `artifacts`, consuela skips that folder.
 
-**Other caches (asked one by one)**
+**Other caches (optional)**
 
-With `--cache`, which includes a run without flags, consuela also looks at each folder directly inside `~/.cache` and `~/Library/Caches`. It lists every folder of 1G or more that no plan line covers, largest first. After the plan runs, it asks about each folder with `Wipe the contents of <folder> (<size>)? [y/N]`. Only `y` wipes it; the folder itself stays. These sizes are not part of "This run".
+With `--cache`, which includes a run without flags, consuela also looks at each folder directly inside `~/.cache` and `~/Library/Caches`. It lists every folder of 1G or more that no plan line covers, largest first, before asking to proceed. At a terminal, the confirmation prompt lets you run the default plan (`y`), include all listed other caches (`a`), or pick them one by one upfront (`p`, asking `Wipe <folder> (<size>)? [y/N]`). Only confirmed folders are wiped; the folder itself stays. These sizes are not part of `Plan:`.
 
 - It asks only at a terminal. With `-y` or without a terminal, it lists the folders as skipped and deletes none of them. `--dry-run` and `--report` list them.
 - It never offers `*.ShipIt` and `*-updater` folders (pending app updates), `com.apple.*`, `com.spotify.client`, or `ms-playwright`.
@@ -66,9 +66,9 @@ The Docker line is an estimate (`~`). consuela adds the Images, Containers, and 
 
 Build cache and images can share layers, so consuela adds the reclaimable column only. It never adds the image total to the build cache total.
 
-After the plan, `--docker` lists every Docker volume with its size and how many containers use it. Volumes are never part of `--docker`, and their sizes are not in "This run".
+After the plan, `--docker` lists kept Docker volumes sorted largest first (collapsing `0B` anonymous volumes into a count line) with their size and container usage. Volumes are never part of `--docker`, and their sizes are not in `Plan:`.
 
-consuela resolves the Docker context once, the same way the `docker` command does. The lookup follows `DOCKER_HOST`, `DOCKER_CONTEXT`, and `docker context use`. The scan and the prune both use that context, and the plan shows its endpoint. Any `unix://` socket counts as local. With `-y`, consuela skips Docker cleanup when the endpoint is not a `unix://` socket or cannot be read. Run consuela without `-y` to confirm a remote cleanup at the prompt.
+consuela resolves the Docker context once, the same way the `docker` command does. The lookup follows `DOCKER_HOST`, `DOCKER_CONTEXT`, and `docker context use`. The scan and the prune both use that context. The plan shows the context name for local sockets and the full endpoint for remote endpoints, `--docker-volume`, and `--report`. Any `unix://` socket counts as local. With `-y`, consuela skips Docker cleanup when the endpoint is not a `unix://` socket or cannot be read. Run consuela without `-y` to confirm a remote cleanup at the prompt.
 
 ## Opt-in targets
 
@@ -100,7 +100,7 @@ consuela checks these rules again right before it deletes. When `XcodeBuildMCP` 
 
 consuela skips the whole flag when no launcher points to a version, or when a process runs from `webdeploy`, such as Fusion or its streamer. It checks these rules again right before it deletes. Open Fusion once afterwards to confirm it starts.
 
-**Simulators.** `--simulators` asks about each item at a terminal. It never picks a runtime or simulator by itself. With `-y`, `--dry-run`, or without a terminal, it lists the items and deletes none of them. Their sizes are not part of "This run".
+**Simulators.** `--simulators` asks about each item at a terminal. It never picks a runtime or simulator by itself. With `-y`, `--dry-run`, or without a terminal, it lists the items and deletes none of them. Their sizes are not part of `Plan:`.
 
 - **Runtimes**: `Delete runtime iOS 18.5 (8.0G) and its 13 simulator(s) (4.2G)? [y/N]`. `y` runs `xcrun simctl delete` on those simulators, then `xcrun simctl runtime delete`. Deleting the simulators first leaves none without a runtime. A runtime serves every Xcode on the Mac. Xcode > Settings > Components downloads it again.
 - **Simulators** of 100M or more: `Big Phone (iOS 26.5, 4.0G, last used 2026-09-16): delete, erase, or keep? [d/e/K]`. `e` runs `xcrun simctl erase`, which resets the simulator to factory state and keeps it.
@@ -211,7 +211,7 @@ Disk Utility may still report the old free space until Time Machine local snapsh
 
 ## Cleanup policy
 
-Each plan line names the operation that will run. A `~` before a size marks an estimate. The command on that line can free more or less than shown. The "This run" line lists estimated sizes separately.
+Each plan line names the target that will be cleaned. A `~` before a size marks an estimate. The command on that line can free more or less than shown. The `Plan:` line shows the combined total with estimated sizes broken out.
 
 - **Wipe directory contents** (`clear_dir`): delete everything inside a cache directory, keep the directory. Used for DerivedData, CoreSimulator caches, simulator logs, xcodebuild, SwiftPM, Bun's install cache, Homebrew's download cache, and for npm/Yarn/pip/uv/CocoaPods when the tool is not on PATH.
 - **Allowlist**: consuela resolves symlinks before it wipes a directory or deletes XCTestDevices. The resolved path must match one of these entries:
