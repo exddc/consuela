@@ -442,7 +442,7 @@ check "default run still lists the existing groups" contains "$OUT" "XCTestDevic
 echo "== report contents"
 run --report -y
 check "report lists opt-in previews with its flag" contains "$OUT" "--xcode-previews"
-check "report lists the volume as kept" contains "$OUT" "openchime-buildroot-cache  (no containers use it)"
+check "report lists the volume as kept" contains "$OUT" "openchime-buildroot-cache  (unused)"
 check "report shows Cursor's pending update" contains "$OUT" "pending install: update.I0j8oPc"
 check "report marks the active Fusion install" contains "$OUT" "active Fusion install"
 check "report lists inactive Fusion versions with their flag" contains "$OUT" "Inactive Fusion versions (1)"
@@ -686,7 +686,7 @@ MID_PROMPT='Mid Phone (iOS 26.5, 1.0G, last used never): delete, erase, or keep?
 sims_setup
 run --dry-run --simulators
 check "simulators dry run exits 0 ($ST: $ERR)" [ "$ST" -eq 0 ]
-check "simulators are not part of This run" contains "$OUT" "This run:   0B"
+check "simulators are not part of Plan" lacks "$OUT" "Plan:"
 check "dry run lists the runtime with its simulators" contains "$OUT" "10.0G  runtime iOS 18.5 with 2 simulator(s)"
 check "dry run lists a big simulator" contains "$OUT" "4.0G  Big Phone (iOS 26.5, last used 2026-09-16)"
 check "small simulator not offered" lacks "$OUT" "Tiny Phone"
@@ -816,14 +816,43 @@ check "malformed Cursor state reported, not guessed" contains "$OUT" "ShipItStat
 echo "== Docker: observed state"
 setup
 run --dry-run --docker
-check "docker estimate ~3.7G from reclaimable rows" contains "$OUT" "3.7G  Docker unused images"
-check "This run excludes the volume" contains "$OUT" "This run:   ~3.7G estimated"
-check "volume reported as kept" contains "$OUT" "6.4G  openchime-buildroot-cache  (no containers use it)"
-check "volume report names the context" contains "$OUT" "context desktop-linux, unix://$H/.docker/run/docker.sock"
+check "docker estimate ~3.7G from reclaimable rows" contains "$OUT" "~3.7G  Unused images"
+check "Plan excludes the volume" contains "$OUT" "Plan: ~3.7G estimated"
+check "volume reported as kept" contains "$OUT" "6.4G  openchime-buildroot-cache  (unused)"
+check "volume report names the context" contains "$OUT" "Docker volumes kept (desktop-linux):"
+setup
+printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t0\t0B\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\t0\t0B\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t1\t0B\n1111111111111111111111111111111111111111111111111111111111111111\t0\t45.7MB\nopenchime-buildroot-cache\t0\t6.844GB\n' >"$S/docker_volumes"
+run --dry-run --docker
+check "empty anonymous volumes are collapsed" contains "$OUT" "2 empty anonymous volumes (unused)"
+check "empty anonymous in-use volumes are collapsed" contains "$OUT" "1 empty anonymous volume (in use)"
+check "empty anonymous hashes are omitted" lacks "$OUT" "0123456789abcdef"
+check "non-empty anonymous volume is still shown" contains "$OUT" "1111111111111111111111111111111111111111111111111111111111111111  (unused, anonymous)"
 setup
 run -y --docker
 check "--docker prunes with pinned context" contains "$(mutations)" "docker --context desktop-linux system prune -af"
 check "--docker never removes volumes" lacks "$(mutations)" "volume"
+check "--docker reports reclaimed total" contains "$OUT" "Done. Reclaimed ~3.7G"
+setup
+stub docker <<'EOF'
+#!/bin/sh
+S=$CONSUELA_TEST_STATE
+ctx=
+if [ "$1" = --context ]; then ctx=$2; shift 2; fi
+case "$1 $2" in
+  "context inspect") cat "$S/docker_context" ;;
+  "system df")
+    case "$*" in *" -v "*) ;; *) cat "$S/docker_df" ;; esac
+    ;;
+  "system prune")
+    echo "Deleted Images:"
+    echo "deleted: sha256:abc"
+    echo "Total reclaimed space: 1.5GB"
+    ;;
+esac
+EOF
+run -y --docker
+check "--docker parses exact reclaimed space from prune output" contains "$OUT" "Done. Reclaimed 1.4G"
+check "--docker hides verbose prune output on success" lacks "$OUT" "deleted: sha256:abc"
 
 echo "== Docker: volume-only mode"
 setup
@@ -910,8 +939,8 @@ echo "$H/.npm" >"$S/npm_cache"
 mkfile_kb "$H/.npm/_npx/0a1b/node_modules/pkg/index.js" 300
 mkfile_kb "$H/.npm/_logs/debug.log" 200
 run --dry-run --cache
-check "npm line counts only _cacache" contains "$OUT" "16K  npm cache clean --force"
-check "npx cache planned separately" contains "$OUT" "300K  npx package cache"
+check "npm line counts only _cacache" contains "$OUT" "16K  npm cache"
+check "npx cache planned separately" contains "$OUT" "300K  npx cache"
 run -y --cache
 check "npm cache clean ran" contains "$(mutations)" "npm cache clean --force"
 check "npx cache emptied" [ -z "$(ls -A "$H/.npm/_npx")" ]
@@ -934,7 +963,7 @@ mkfile_kb "$C/node-gyp/22.0.0/include/node/node.h" 24
 mkfile_kb "$H/.cache/prisma/master/engine" 32
 mkfile_kb "$H/.cache/node/corepack/v1/pnpm/9.0.0/bin" 8
 run --dry-run --cache
-check "brew cleanup estimate skips the download cache" contains "$OUT" "~    2.0M  brew cleanup (old versions, stale files)"
+check "brew cleanup estimate skips the download cache" contains "$OUT" "~2.0M  Homebrew cleanup (old versions, stale files)"
 check "TypeScript cache planned" contains "$OUT" "40K  TypeScript typings cache"
 check "node-gyp headers planned" contains "$OUT" "24K  node-gyp headers"
 check "Prisma engines planned" contains "$OUT" "32K  Prisma engines"
@@ -950,13 +979,14 @@ echo "$C/Homebrew" >"$S/brew_cache"
 run --dry-run --cache
 check "nothing for brew cleanup means no line" lacks "$OUT" "brew cleanup"
 setup
-mkfile_kb "$C/node-gyp/20.6.1/include/node/node.h" 24
+mkfile_kb "$C/node-gyp/20.6.1/include/node/node.h" 102400
 stub id <<'EOF'
 #!/bin/sh
 echo 99999
 EOF
 run --dry-run --cache
-check "folder owned by another user skipped" contains "$ERR" "skipping $C/node-gyp: $C/node-gyp/20.6.1 is owned by"
+check "folder owned by another user skipped" contains "$ERR" "skipping ~/Library/Caches/node-gyp: 20.6.1 is owned by"
+check "owned-by-root warning is not duplicated" [ "$(printf '%s\n' "$ERR" | grep -c 'node-gyp')" -eq 1 ]
 check "skipped folder not planned" lacks "$OUT" "node-gyp headers"
 
 echo "== unknown caches are asked about one by one"
@@ -967,13 +997,13 @@ mkfile_kb "$C/some-app-updater/pending/app.zip" 102400
 mkfile_kb "$C/pypoetry/virtualenvs/big/lib/x" 102400
 mkfile_kb "$H/.cache/small/x" 64
 run --dry-run --cache
-check "dry run lists unknown caches" contains "$OUT" "Other caches consuela does not know (asked one by one at a terminal):"
+check "dry run lists unknown caches" contains "$OUT" "Other caches (200.0M, optional at a terminal):"
 check "big ~/.cache folder listed" contains "$OUT" "100.0M  ~/.cache/bigtool"
 check "big Library/Caches folder listed" contains "$OUT" "~/Library/Caches/OtherApp"
 check "small folder not listed" lacks "$OUT" "~/.cache/small"
 check "updater cache not listed" lacks "$OUT" "some-app-updater"
 check "folder holding a planned path not listed" lacks "$OUT" "~/Library/Caches/pypoetry"
-check "unknown caches not in this run" lacks "$OUT" "This run:   200"
+check "unknown caches not in Plan" lacks "$OUT" "Plan: 200"
 run --report
 check "report lists unknown caches" contains "$OUT" "100.0M  ~/.cache/bigtool"
 run -y --cache
@@ -983,20 +1013,29 @@ setup
 mkfile_kb "$H/.cache/bigtool/blobs/a" 102400
 mkfile_kb "$C/OtherApp/data" 102400
 mkfile_kb "$C/pypoetry/virtualenvs/big/lib/x" 102400
-run_tty 'Proceed? [y/N] =y' 'Wipe the contents of ~/.cache/bigtool (100.0M)? [y/N] =y' \
-  'Wipe the contents of ~/Library/Caches/OtherApp (100.0M)? [y/N] =n' -- --cache
-check "answered yes exits 0 ($OUT)" [ "$ST" -eq 0 ]
+run_tty '[p]ick other, [N]o: =p' \
+  'Wipe ~/.cache/bigtool (100.0M)? [y/N] =y' \
+  'Wipe ~/Library/Caches/OtherApp (100.0M)? [y/N] =n' -- --cache
+check "answered pick exits 0 ($OUT)" [ "$ST" -eq 0 ]
 check "yes empties the folder" [ -z "$(ls -A "$H/.cache/bigtool")" ]
 check "yes keeps the folder itself" [ -d "$H/.cache/bigtool" ]
 check "no keeps the other cache" [ -f "$C/OtherApp/data" ]
 check "virtualenvs never offered" [ -f "$C/pypoetry/virtualenvs/big/lib/x" ]
+check "reclaimed total includes chosen unknown cache" contains "$OUT" "Done. Reclaimed 100.1M"
+setup
+mkfile_kb "$H/.cache/bigtool/blobs/a" 102400
+mkfile_kb "$C/OtherApp/data" 102400
+run_tty '[p]ick other, [N]o: =a' -- --cache
+check "answered all exits 0 ($OUT)" [ "$ST" -eq 0 ]
+ok "all empties both unknown caches" '[ -z "$(ls -A "$H/.cache/bigtool")" ] && [ -z "$(ls -A "$C/OtherApp")" ]'
+ok "all reports full reclaimed total" 'printf "%s\n" "$OUT" | grep -q "Done\. Reclaimed 20[0-9]\."'
 ok "unknown caches start at 1G by default" '(HOME=$H; . "$ROOT/consuela"; [ "$UNKNOWN_CACHE_MIN_KB" -eq 1048576 ])'
 run --dry-run --xcode
 check "--xcode alone does not scan unknown caches" lacks "$OUT" "Other caches"
 setup
 rm -rf "$C/pypoetry" "$H/.npm"
 mkfile_kb "$H/.cache/bigtool/blobs/a" 102400
-run_tty 'Wipe the contents of ~/.cache/bigtool (100.0M)? [y/N] =y' -- --cache
+run_tty 'Wipe ~/.cache/bigtool (100.0M)? [y/N] =y' -- --cache
 check "empty plan still asks about unknown caches ($OUT)" [ -z "$(ls -A "$H/.cache/bigtool")" ]
 check "empty plan with unknown caches exits 0" [ "$ST" -eq 0 ]
 
