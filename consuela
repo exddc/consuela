@@ -10,21 +10,24 @@ TILDE='~'
 
 usage() {
   cat <<'EOF'
-usage: consuela [--xcode] [--cache] [--docker | --docker-all | --docker-dangling]
-                [--xcode-previews] [--xcodebuildmcp] [--fusion] [--simulators]
+usage: consuela [--xcode] [--xcodebuildmcp] [--cache]
+                [--docker | --docker-all | --docker-dangling]
+                [--xcode-previews] [--fusion] [--simulators]
                 [--docker-volume NAME]... [-y] [--dry-run]
        consuela --report [-y]
        consuela --update
        consuela --version
 
-With no group flags, scans and cleans --xcode, --cache, and --docker after
-confirmation. The other flags are opt-in and never part of a default run.
-Any group flag limits the run to the groups you name.
+With no group flags, scans and cleans --xcode, --xcodebuildmcp, --cache, and
+--docker after confirmation. The other flags are opt-in and never part of a
+default run. Any group flag limits the run to the groups you name.
 
   --xcode             XCTestDevices, unavailable simulators and runtimes
                       (skipped when consuela finds more than one Xcode),
                       DerivedData, CoreSimulator caches, simulator logs,
                       xcodebuild cache, SwiftPM cache, CocoaPods cache
+  --xcodebuildmcp     XcodeBuildMCP DerivedData and finished test products;
+                      workspaces with a held lock are skipped
   --cache             npm, npx, Yarn, pnpm, Bun, pip, uv, Poetry (cache and
                       artifacts; virtualenvs kept), Homebrew download cache,
                       brew cleanup, TypeScript, node-gyp, Corepack, Next.js
@@ -40,8 +43,6 @@ Any group flag limits the run to the groups you name.
 Opt-in:
   --xcode-previews    Xcode Previews simulators
                       (xcrun simctl --set <Previews set> delete all)
-  --xcodebuildmcp     XcodeBuildMCP DerivedData and finished test products;
-                      workspaces with a held lock are skipped
   --fusion            Fusion webdeploy versions no launcher points to, and
                       broken launchers; skipped while Fusion runs
   --simulators        asks at a terminal about each downloaded runtime
@@ -1604,6 +1605,23 @@ $SELECTED_UNKNOWN
 EOF
 }
 
+local_snapshots_info() {
+  have tmutil || return 1
+  snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -o 'com\.apple\.TimeMachine\.[0-9-]*') || return 1
+  n=$(printf '%s\n' "$snaps" | grep -c .)
+  newest=$(printf '%s\n' "$snaps" | LC_ALL=C sort | sed -n '$p')
+  printf '%s %s\n' "$n" "${newest#com.apple.TimeMachine.}"
+}
+
+print_snapshot_note() {
+  info=$(local_snapshots_info) || return 0
+  IFS=' ' read -r snap_n snap_newest <<EOF
+$info
+EOF
+  printf '%sNote: %s Time Machine local snapshot(s) (newest %s) can hold deleted files until macOS removes them; tmutil deletelocalsnapshots / removes these local restore points now.%s\n' \
+    "$C_DIM" "$snap_n" "$snap_newest" "$C_RESET"
+}
+
 finish_run() {
   free_kb=$(df -Pk "$HOME_REAL" 2>/dev/null | awk 'NR==2 {print $4}')
   free_note=
@@ -1624,6 +1642,7 @@ finish_run() {
     n=$(printf '%s' "$FAILED_STEPS" | awk 'END { print NR }')
     if [ "$SAVED_KB" -gt 0 ] || [ "$SAVED_UNKNOWN" -gt 0 ]; then
       printf '\n%sReclaimed %s%s%s.\n' "$C_BOLD" "$reclaimed_str" "$C_RESET" "$free_note"
+      print_snapshot_note
     fi
     echo "Done with $n failed step(s):" >&2
     printf '%s' "$FAILED_STEPS" >&2
@@ -1632,6 +1651,7 @@ finish_run() {
   if [ "$CLEANED_COUNT" -gt 0 ]; then
     printf '\n%sDone.%s Reclaimed %s%s%s%s.\n' \
       "$C_GREEN" "$C_RESET" "$C_BOLD" "$reclaimed_str" "$C_RESET" "$free_note"
+    print_snapshot_note
   else
     echo "Done. Nothing deleted."
   fi
@@ -2328,11 +2348,11 @@ report_review() {
 }
 
 report_snapshots() {
-  have tmutil || return 0
-  snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -o 'com\.apple\.TimeMachine\.[0-9-]*') || return 0
-  n=$(printf '%s\n' "$snaps" | grep -c .)
-  newest=$(printf '%s\n' "$snaps" | LC_ALL=C sort | sed -n '$p')
-  printf '  %9s  %s\n' '?' "$n Time Machine local snapshot(s), newest ${newest#com.apple.TimeMachine.}"
+  info=$(local_snapshots_info) || return 0
+  IFS=' ' read -r snap_n snap_newest <<EOF
+$info
+EOF
+  printf '  %9s  %s\n' '?' "$snap_n Time Machine local snapshot(s), newest $snap_newest"
   printf '             %s\n' "can hold deleted files until macOS removes them, usually within 24 hours; tmutil deletelocalsnapshots / removes these local restore points now"
 }
 
@@ -2400,8 +2420,8 @@ run_report() {
   scan_docker
   scan_unknown_caches
 
-  defaults="xcode cache docker"
-  optin="xcode-previews xcodebuildmcp fusion"
+  defaults="xcode xcodebuildmcp cache docker"
+  optin="xcode-previews fusion"
   echo
   echo "Cleanup targets (size measured on disk; ~ = estimated reclaimable; ? = unknown):"
   if [ "$PLAN_COUNT" -eq 0 ]; then
@@ -2526,6 +2546,7 @@ consuela_main() {
 
   if [ "$ANY_GROUP" -eq 0 ]; then
     DO_XCODE=1
+    DO_MCP=1
     DO_CACHE=1
     DO_DOCKER=1
   fi

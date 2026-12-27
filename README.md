@@ -28,6 +28,18 @@ Without Xcode, consuela skips XCTestDevices, unavailable simulators, and unavail
 
 When the plan includes Xcode data, consuela checks for your Xcode, Simulator, booted simulators, and `xcodebuild`. If any are running, it lists them and asks for confirmation even when you passed `-y`. It also asks when the check fails. So `-y` does not make an Xcode cleanup unattended while these tools run. Do not start Xcode builds or tests until cleanup finishes.
 
+**XcodeBuildMCP (`--xcodebuildmcp`)**
+
+In `~/Library/Developer/XcodeBuildMCP/workspaces/*`, removes the contents of `DerivedData` and finished `test-products/*.xctestproducts` with their completion markers. Keeps `state`, `locks`, `logs`, `result-bundles`, other files, and whole workspaces that hold a lock.
+
+For test products, consuela uses the same protection rule as XcodeBuildMCP's own `purge` command. The other rules are stricter:
+
+- A `DerivedData` folder qualifies only when every entry is a project folder with an `info.plist` or a `*.noindex` folder. One unknown entry or symlink skips the whole folder.
+- A test products folder qualifies only when its name matches `<tool>_<time>_pid<n>_<hex>.xctestproducts`, and either its `.xcodebuildmcp-completed` marker exists or the owning process has exited.
+- A workspace with anything in `locks`, or an unreadable `locks` folder, is skipped.
+
+consuela checks these rules again right before it deletes. When `XcodeBuildMCP` runs, consuela lists it with the Xcode tools and asks even with `-y`.
+
 **Caches (`--cache`)**
 
 Package-manager and tool caches that refill on demand:
@@ -77,20 +89,11 @@ These flags are never part of a run without flags. Name them to include them. A 
 | Flag | Removes | Keeps |
 | --- | --- | --- |
 | `--xcode-previews` | Xcode Previews simulators, with `xcrun simctl --set "~/Library/Developer/Xcode/UserData/Previews/Simulator Devices" delete all` | the rest of `Xcode/UserData`, and `Simulator%20Devices` |
-| `--xcodebuildmcp` | in `~/Library/Developer/XcodeBuildMCP/workspaces/*`: the contents of `DerivedData`, and finished `test-products/*.xctestproducts` with their completion markers | `state`, `locks`, `logs`, `result-bundles`, other files, and whole workspaces that hold a lock |
 | `--fusion` | in `~/Library/Application Support/Autodesk/webdeploy/production`: Fusion version folders no launcher points to, and with them launchers whose version is gone | the active version, its launcher, `meta`, folders without a Fusion app, and folders newer than the launchers |
 | `--simulators` | what you pick at the prompts: downloaded runtimes with their simulators, and simulators of 100M or more (delete or erase) | everything you do not pick, and running simulators |
 | `--docker-volume NAME` | one named Docker volume, with `docker volume rm NAME` | every volume you did not name |
 
 **Xcode Previews.** simctl deletes only registered devices, the folders with a `device.plist`. Folders without one stay. consuela never deletes `Xcode/UserData` itself. The Xcode check described above also covers this flag.
-
-**XcodeBuildMCP.** For test products, consuela uses the same protection rule as XcodeBuildMCP's own `purge` command. The other rules are stricter:
-
-- A `DerivedData` folder qualifies only when every entry is a project folder with an `info.plist` or a `*.noindex` folder. One unknown entry or symlink skips the whole folder.
-- A test products folder qualifies only when its name matches `<tool>_<time>_pid<n>_<hex>.xctestproducts`, and either its `.xcodebuildmcp-completed` marker exists or the owning process has exited.
-- A workspace with anything in `locks`, or an unreadable `locks` folder, is skipped.
-
-consuela checks these rules again right before it deletes. When `XcodeBuildMCP` runs, consuela lists it with the Xcode tools and asks even with `-y`.
 
 **Fusion.** Fusion keeps each version it streams in a folder named by a hex hash, about 11G each, and leaves old ones behind after updates. The `Autodesk Fusion.app` launcher symlink points into the active version. A folder qualifies only when all of these hold:
 
@@ -207,7 +210,7 @@ With group flags, consuela scans only those groups.
 
 consuela exits 0 after a dry run or report, when nothing needs cleaning, or when every step succeeds. It exits 1 for a usage error, a declined prompt, a failed step, or when it cannot start, for example outside macOS. When a step fails, consuela runs the remaining steps and lists the failed ones on stderr. If consuela cannot scan something, such as Docker with the daemon stopped, it prints a warning and skips it. The exit status does not change.
 
-Disk Utility may still report the old free space until Time Machine local snapshots expire. The delay is not a failed cleanup. `consuela --report` lists the snapshots and the deletes macOS has not finished yet. To free the snapshots right away, run `tmutil deletelocalsnapshots /`. That also removes these local restore points, and consuela never runs it.
+Disk Utility may still report the old free space until Time Machine local snapshots expire. The delay is not a failed cleanup. consuela notes local snapshots after a cleanup, and `consuela --report` lists them along with deletes macOS has not finished yet. To free the snapshots right away, run `tmutil deletelocalsnapshots /`. That also removes these local restore points, and consuela never runs it.
 
 ## Cleanup policy
 
