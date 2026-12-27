@@ -434,10 +434,11 @@ done
 check "dry runs and reports leave every fixture file unchanged" [ "$before" = "$(inventory)" ]
 
 run --dry-run
-for optin in "Xcode Previews" XcodeBuildMCP "Docker volume openchime" "Inactive Fusion"; do
+for optin in "Xcode Previews" "Docker volume openchime" "Inactive Fusion"; do
   check "default run leaves out opt-in $optin" lacks "$OUT" "$optin"
 done
 check "default run still lists the existing groups" contains "$OUT" "XCTestDevices"
+check "default run includes XcodeBuildMCP" contains "$OUT" "XcodeBuildMCP"
 
 echo "== report contents"
 run --report -y
@@ -453,6 +454,11 @@ check "report lists Poetry virtualenvs as kept" contains "$OUT" "--cache keeps t
 default_line=$(printf '%s\n' "$OUT" | grep '^Default run')
 check "default total holds Docker's ~3.7G estimate, not the volume: $default_line" contains "$default_line" "~3.7G estimated"
 check "default total leaves out the 6.4G volume" lacks "$default_line" "6.4G"
+rm -rf "$P" "$L/Application Support/Autodesk"
+run --report
+check "report still lists XcodeBuildMCP" contains "$OUT" "--xcodebuildmcp"
+optin_line=$(printf '%s\n' "$OUT" | grep '^Opt-in flags together')
+check "report counts XcodeBuildMCP in default total, not opt-in: $optin_line" contains "$optin_line" "0B"
 run --report --xcode
 check "--report rejects group flags" [ "$ST" -eq 1 ]
 
@@ -485,6 +491,18 @@ run --report
 chmod -R u+rwx "$T/tmp/Deleting-3333/locked"
 ok "unreadable Deleting folder is marked >" 'printf "%s\n" "$OUT" | grep -q ">[0-9.]*[KMG]  1 Deleting-\* folder(s)"'
 check "unreadable Deleting folder says so" contains "$OUT" "part of it is unreadable"
+
+echo "== cleanup notes Time Machine local snapshots when present"
+setup
+run -y --cache
+check "cleanup with no snapshots prints no snapshot note" lacks "$OUT" "Time Machine local snapshot"
+setup
+printf 'Snapshots for disk /:\ncom.apple.TimeMachine.2026-11-07-101010.local (dataless)\ncom.apple.TimeMachine.2026-11-08-163808.local (dataless)\n' >"$S/tmutil"
+run -y --cache
+check "cleanup with snapshots exits 0 ($ST: $ERR)" [ "$ST" -eq 0 ]
+check "cleanup prints snapshot count and newest" contains "$OUT" "Note: 2 Time Machine local snapshot(s) (newest 2026-11-08-163808)"
+check "cleanup prints tmutil command" contains "$OUT" "tmutil deletelocalsnapshots /"
+check "cleanup runs no tmutil mutation" lacks "$(mutations)" "tmutil"
 
 echo "== XcodeBuildMCP keeps state, locks, sources, active runs"
 setup
